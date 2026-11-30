@@ -1,0 +1,93 @@
+name: Build XiaohaBMSTest Unsigned IPA
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Verify free-signing entitlements absence
+        run: |
+          if find . -maxdepth 4 -name '*.entitlements' | grep -q .; then
+            echo "Error: found unexpected entitlements file that may conflict with Free Apple ID"
+            exit 1
+          fi
+          echo "Verified: no entitlements files present."
+
+      - name: Run protocol unit tests
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; devices=json.load(sys.stdin)['devices']; ids=[item['udid'] for runtime,items in devices.items() if 'iOS' in runtime for item in items if item.get('isAvailable')]; print(ids[-1] if ids else '')")
+          test -n "$SIM_ID"
+          echo "Using iOS Simulator: $SIM_ID"
+          xcodebuild test \
+            -project XiaohaBMSTest.xcodeproj \
+            -scheme XiaohaBMSTestTests \
+            -sdk iphonesimulator \
+            -destination "id=${SIM_ID}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build unsigned Release iOS app
+        run: |
+          set -o pipefail
+          mkdir -p build
+          if ! xcodebuild build \
+            -project XiaohaBMSTest.xcodeproj \
+            -scheme XiaohaBMSTest \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" 2>&1 | tee build/xcodebuild.log; then
+            echo "=== XCODEBUILD ERRORS ==="
+            grep -n -C 2 -E "(: error:|fatal error:|BUILD FAILED)" build/xcodebuild.log || tail -n 80 build/xcodebuild.log
+            exit 1
+          fi
+
+      - name: Package and inspect unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/XiaohaBMSTest.app"
+          test -d "$APP_PATH"
+          /usr/libexec/PlistBuddy -c "Print :NSBluetoothAlwaysUsageDescription" "${APP_PATH}/Info.plist"
+          rm -rf build/Payload build/XiaohaBMSTest-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/XiaohaBMSTest.app
+          (cd build && /usr/bin/zip -r XiaohaBMSTest-unsigned.ipa Payload)
+          shasum -a 256 build/XiaohaBMSTest-unsigned.ipa > build/XiaohaBMSTest-unsigned.ipa.sha256
+          ls -lh build/XiaohaBMSTest-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaohaBMSTest-unsigned-ipa
+          path: |
+            build/XiaohaBMSTest-unsigned.ipa
+            build/XiaohaBMSTest-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
